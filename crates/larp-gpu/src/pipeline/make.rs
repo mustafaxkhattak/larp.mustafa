@@ -876,6 +876,7 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
 /// with fading draws but never use the mask. A first request for a new
 /// variant is handled by [`ready`], including its usual cache lookup.
 fn listed() {
+    HOLD_BEGAN.get_or_init(Instant::now);
     HOLD.store(true, Ordering::Relaxed);
     let spawned = std::thread::Builder::new().name("larp-pipelines-listed".into()).spawn(|| {
         let began = Instant::now();
@@ -925,6 +926,9 @@ static LISTED_QUEUED: AtomicBool = AtomicBool::new(false);
 /// Whether the title is kept at its menu ([`holding_input`]).
 static HOLD: AtomicBool = AtomicBool::new(false);
 
+/// When the title was first kept at its menu ([`HOLD`]), for [`hold_max`].
+static HOLD_BEGAN: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+
 /// Whether the title gets no input yet: from its first creation of a
 /// pipeline until the workers' queue has been empty for [`HOLD_EMPTY`]
 /// with the listed pipelines queued. The title's menu shows and its world
@@ -935,10 +939,48 @@ static HOLD: AtomicBool = AtomicBool::new(false);
 /// later (the second batch of a first run, with no list; tens in play)
 /// are made beside the title.
 pub fn holding_input() -> bool {
-    HOLD.load(Ordering::Relaxed)
+    HOLD.load(Ordering::Relaxed) && !hold_over()
 }
 
 const HOLD_EMPTY: Duration = Duration::from_secs(3);
+
+/// How long the title may be kept at its menu before it gets its input
+/// anyway and the rest of the queue is made beside it, from
+/// `LARP_PIPELINE_HOLD_MAX_S` (seconds; `0` keeps it until every queued
+/// pipeline is made). Unset, 60 s on a low-spec PC, where the whole set
+/// takes far longer than a player will wait, and no limit elsewhere, where
+/// it is made in a minute or so.
+fn hold_max() -> Option<Duration> {
+    static MAX: OnceLock<Option<Duration>> = OnceLock::new();
+    *MAX.get_or_init(|| {
+        let max = match parse_hold_max(std::env::var("LARP_PIPELINE_HOLD_MAX_S").ok().as_deref()) {
+            Some(explicit) => explicit,
+            None if crate::cardmem::low_spec() => Some(Duration::from_secs(60)),
+            None => None,
+        };
+        match max {
+            Some(d) => tracing::info!(
+                hold_max_s = d.as_secs(),
+                "pipelines: the title's menu hold is bounded (LARP_PIPELINE_HOLD_MAX_S)"
+            ),
+            None => tracing::info!("pipelines: the title is held until every queued pipeline is made"),
+        }
+        max
+    })
+}
+
+/// `None` if `LARP_PIPELINE_HOLD_MAX_S` is unset or unreadable (use the
+/// default), `Some(None)` for `0` (no limit), `Some(Some(d))` for `d`.
+fn parse_hold_max(raw: Option<&str>) -> Option<Option<Duration>> {
+    let secs = raw?.trim().parse::<u64>().ok()?;
+    Some((secs > 0).then(|| Duration::from_secs(secs)))
+}
+
+/// Whether the title has stood at its menu for [`hold_max`]: it gets its
+/// input then, and the rest of the queue is made beside it.
+fn hold_over() -> bool {
+    HOLD_BEGAN.get().is_some_and(|began| hold_max().is_some_and(|max| began.elapsed() >= max))
+}
 
 /// Whether the title stands in [`wait_until_all_made`] (its watchdog is
 /// fed meanwhile, [`feeder`]).
@@ -961,14 +1003,21 @@ pub fn wait_until_all_made() {
     let waiting = WAITING.load(Ordering::Relaxed);
     feeder();
     AT_PHASES.store(true, Ordering::Relaxed);
+    let deadline = hold_max().map(|max| began + max);
+    let mut left_over = 0;
     while WAITING.load(Ordering::Relaxed) > 0 {
+        if deadline.is_some_and(|d| Instant::now() >= d) {
+            left_over = WAITING.load(Ordering::Relaxed);
+            break;
+        }
         std::thread::sleep(Duration::from_millis(50));
     }
     AT_PHASES.store(false, Ordering::Relaxed);
     tracing::info!(
         queued_at_its_start = waiting,
+        left_over,
         ms = began.elapsed().as_millis() as u64,
-        "pipelines: the title's render phases are built, it was held until every queued pipeline was made"
+        "pipelines: the title's render phases are built, its wait for pipelines is over"
     );
 }
 
@@ -998,10 +1047,26 @@ fn progress() {
         let mut batch_loaded_from = super::blobs::LOADED.load(Ordering::Relaxed);
         let mut empty_since: Option<Instant> = None;
         let mut shown: Option<(u64, u64, bool)> = None;
+        // Set when the menu hold ended with pipelines still queued: their bar
+        // stays off the picture during play, until the queue has drained once.
+        let mut suppress = false;
         loop {
             std::thread::sleep(Duration::from_millis(250));
             let waiting = WAITING.load(Ordering::Relaxed);
             let made = FINISHED.load(Ordering::Relaxed).saturating_sub(batch_from);
+            if HOLD.load(Ordering::Relaxed) && hold_over() {
+                HOLD.store(false, Ordering::Relaxed);
+                suppress = waiting > 0;
+                if suppress && shown.take().is_some() {
+                    crate::overlay::hide_top();
+                }
+                tracing::info!(
+                    made,
+                    waiting,
+                    hold_max_s = hold_max().map_or(0, |d| d.as_secs()),
+                    "pipelines: the menu hold is over, the title gets its input; the rest are made beside it"
+                );
+            }
             let of = made + waiting;
             let compiled = super::blobs::MADE.load(Ordering::Relaxed).saturating_sub(batch_made_from);
             let loaded = super::blobs::LOADED.load(Ordering::Relaxed).saturating_sub(batch_loaded_from);
@@ -1023,6 +1088,7 @@ fn progress() {
                     }
                 }
                 if !HOLD.load(Ordering::Relaxed) {
+                    suppress = false;
                     batch_from = FINISHED.load(Ordering::Relaxed);
                     batch_made_from = super::blobs::MADE.load(Ordering::Relaxed);
                     batch_loaded_from = super::blobs::LOADED.load(Ordering::Relaxed);
@@ -1034,7 +1100,7 @@ fn progress() {
             } else {
                 empty_since = None;
             }
-            if (hold || of >= SHOWN_FROM) && shown != Some((made, of, loading_cache)) {
+            if (hold || (!suppress && of >= SHOWN_FROM)) && shown != Some((made, of, loading_cache)) {
                 shown = Some((made, of, loading_cache));
                 crate::overlay::show_at_top(progress_panel(made, of, loading_cache));
             }
@@ -1431,21 +1497,23 @@ fn workers() -> bool {
 
 /// Whether the workers run at normal priority while the title is held at
 /// its menu ([`holding_input`]), and below normal only from then on.
-/// `LARP_PIPELINE_HOLD_PRIORITY=normal|below`.
+/// `LARP_PIPELINE_HOLD_PRIORITY=normal|below`; unset, normal on a low-spec
+/// PC, where the title's threads otherwise starve the workers.
 fn raise_in_hold() -> bool {
     static RAISE: OnceLock<bool> = OnceLock::new();
-    *RAISE.get_or_init(|| parse_raise_in_hold(std::env::var("LARP_PIPELINE_HOLD_PRIORITY").ok().as_deref()))
+    *RAISE.get_or_init(|| {
+        parse_raise_in_hold(std::env::var("LARP_PIPELINE_HOLD_PRIORITY").ok().as_deref())
+            .unwrap_or_else(crate::cardmem::low_spec)
+    })
 }
 
-fn parse_raise_in_hold(value: Option<&str>) -> bool {
+fn parse_raise_in_hold(value: Option<&str>) -> Option<bool> {
     match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
-        Some("normal" | "1") => true,
-        Some("below" | "below_normal" | "0") => false,
-        _ => RAISE_IN_HOLD_DEFAULT,
+        Some("normal" | "1") => Some(true),
+        Some("below" | "below_normal" | "0") => Some(false),
+        _ => None,
     }
 }
-
-const RAISE_IN_HOLD_DEFAULT: bool = false;
 
 /// Whether a worker runs at normal priority for the pipeline it makes next.
 fn raised_now(holding: bool, raise_in_hold: bool) -> bool {
@@ -1642,11 +1710,20 @@ mod tests {
 
     #[test]
     fn hold_priority_switch_parses() {
-        assert!(parse_raise_in_hold(Some("normal")));
-        assert!(parse_raise_in_hold(Some(" 1 ")));
-        assert_eq!(parse_raise_in_hold(Some("other")), RAISE_IN_HOLD_DEFAULT);
-        assert!(!parse_raise_in_hold(Some("Below")));
-        assert_eq!(parse_raise_in_hold(None), RAISE_IN_HOLD_DEFAULT);
+        assert_eq!(parse_raise_in_hold(Some("normal")), Some(true));
+        assert_eq!(parse_raise_in_hold(Some(" 1 ")), Some(true));
+        assert_eq!(parse_raise_in_hold(Some("other")), None);
+        assert_eq!(parse_raise_in_hold(Some("Below")), Some(false));
+        assert_eq!(parse_raise_in_hold(None), None);
+    }
+
+    #[test]
+    fn menu_hold_limit_parses() {
+        assert_eq!(parse_hold_max(Some("90")), Some(Some(Duration::from_secs(90))));
+        assert_eq!(parse_hold_max(Some("30")), Some(Some(Duration::from_secs(30))));
+        assert_eq!(parse_hold_max(Some("0")), Some(None));
+        assert_eq!(parse_hold_max(Some("nonsense")), None);
+        assert_eq!(parse_hold_max(None), None);
     }
 
     #[test]
