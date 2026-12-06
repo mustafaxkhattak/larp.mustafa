@@ -1263,7 +1263,8 @@ fn next() -> Arc<Pending> {
 fn worker_count() -> (usize, usize) {
     let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
     let ram_gib = total_ram_gib();
-    let default = default_workers_for(logical, ram_gib);
+    let low_spec = crate::cardmem::low_spec();
+    let default = default_workers_for(logical, ram_gib, low_spec);
     let env_val = std::env::var("LARP_PRELOAD_THREADS")
         .or_else(|_| std::env::var("LARP_PRELOAD_CPU"))
         .ok();
@@ -1277,9 +1278,16 @@ fn worker_count() -> (usize, usize) {
     };
     let (workers, while_held) = match asked {
         Some(n) => (n, n),
-        None => (default, hold_workers_for(logical, ram_gib)),
+        None => (default, hold_workers_for(logical, ram_gib, low_spec)),
     };
-    tracing::info!(workers, while_held, logical, ram_gib = ?ram_gib, "host pipeline workers: started");
+    tracing::info!(
+        workers,
+        while_held,
+        logical,
+        ram_gib = ?ram_gib,
+        low_spec,
+        "host pipeline workers: started"
+    );
     (workers, while_held)
 }
 
@@ -1306,16 +1314,24 @@ fn total_ram_gib() -> Option<u64> {
 /// pipelines, the driver's own cache empty): 8 workers 2,104 s and 9.9 GB
 /// private at most, 9 workers 1,854 s and 9.5 GB, 12 workers 1,723 s and
 /// 11.5 GB with 13 GB of the PC's memory still free.
-fn default_workers_for(logical: usize, ram_gib: Option<u64>) -> usize {
+fn default_workers_for(logical: usize, ram_gib: Option<u64>, low_spec: bool) -> usize {
     let cpu_target = (logical * 3 / 4).clamp(2, 24);
-    cpu_target.min(memory_cap(ram_gib)).max(2)
+    cpu_target.min(memory_cap(ram_gib, low_spec)).max(2)
 }
 
-/// The most workers a PC's memory lets compile at once.
-fn memory_cap(ram_gib: Option<u64>) -> usize {
+/// The most workers a PC's memory lets compile at once: one less up to 16 GiB
+/// on the low-spec profile, where the RAM is also the title's and the card's
+/// streaming.
+fn memory_cap(ram_gib: Option<u64>, low_spec: bool) -> usize {
     // (A PC sold with n GiB reports a little under it: 31 for 32.)
     match ram_gib {
-        Some(gb) if gb <= 16 => 4,
+        Some(gb) if gb <= 16 => {
+            if low_spec {
+                3
+            } else {
+                4
+            }
+        }
         Some(gb) if gb <= 24 => 6,
         Some(gb) if gb <= 32 => 12,
         Some(gb) if gb <= 64 => 16,
@@ -1328,8 +1344,11 @@ fn memory_cap(ram_gib: Option<u64>) -> usize {
 /// ([`holding_input`]): one for each logical processor, up to 24 and to what
 /// the memory lets ([`memory_cap`]). The title draws its menu and nothing
 /// else then, and the workers stay below its threads' priority.
-fn hold_workers_for(logical: usize, ram_gib: Option<u64>) -> usize {
-    logical.clamp(2, 24).min(memory_cap(ram_gib)).max(default_workers_for(logical, ram_gib))
+fn hold_workers_for(logical: usize, ram_gib: Option<u64>, low_spec: bool) -> usize {
+    logical
+        .clamp(2, 24)
+        .min(memory_cap(ram_gib, low_spec))
+        .max(default_workers_for(logical, ram_gib, low_spec))
 }
 
 /// Whether worker `index` leaves: one of those only the hold has
@@ -1559,20 +1578,26 @@ mod tests {
     #[test]
     fn default_workers_are_capped_by_memory_and_never_exceed_the_processors_share() {
         // 12 threads: 9 by the processors, 8 with 32 GiB (reported as 31).
-        assert_eq!(default_workers_for(12, Some(31)), 9);
-        assert_eq!(default_workers_for(12, Some(32)), 9);
-        assert_eq!(default_workers_for(24, Some(31)), 12);
-        assert_eq!(default_workers_for(12, Some(15)), 4);
-        assert_eq!(default_workers_for(12, Some(23)), 6);
-        assert_eq!(default_workers_for(12, Some(63)), 9);
-        assert_eq!(default_workers_for(12, None), 8);
+        assert_eq!(default_workers_for(12, Some(31), false), 9);
+        assert_eq!(default_workers_for(12, Some(32), false), 9);
+        assert_eq!(default_workers_for(24, Some(31), false), 12);
+        assert_eq!(default_workers_for(12, Some(15), false), 4);
+        assert_eq!(default_workers_for(12, Some(23), false), 6);
+        assert_eq!(default_workers_for(12, Some(63), false), 9);
+        assert_eq!(default_workers_for(12, None, false), 8);
         // A large PC keeps what it had without the cap.
-        assert_eq!(default_workers_for(32, Some(63)), 16);
-        assert_eq!(default_workers_for(32, Some(127)), 24);
-        assert_eq!(default_workers_for(64, Some(255)), 24);
+        assert_eq!(default_workers_for(32, Some(63), false), 16);
+        assert_eq!(default_workers_for(32, Some(127), false), 24);
+        assert_eq!(default_workers_for(64, Some(255), false), 24);
         // Never fewer than 2, and memory never raises the count.
-        assert_eq!(default_workers_for(1, Some(7)), 2);
-        assert_eq!(default_workers_for(4, Some(127)), 3);
+        assert_eq!(default_workers_for(1, Some(7), false), 2);
+        assert_eq!(default_workers_for(4, Some(127), false), 3);
+        // The low-spec profile leaves one more worker's half gigabyte to a
+        // PC of 16 GiB or less.
+        assert_eq!(default_workers_for(12, Some(15), true), 3);
+        assert_eq!(default_workers_for(12, Some(16), true), 3);
+        assert_eq!(default_workers_for(12, Some(23), true), 6);
+        assert_eq!(default_workers_for(24, Some(15), true), 3);
     }
 
     fn pending(stage: &'static str, name: &str) -> Arc<Pending> {
@@ -1626,15 +1651,22 @@ mod tests {
 
     #[test]
     fn the_hold_has_a_worker_for_each_processor_within_the_memory_and_the_extra_leave_after() {
-        assert_eq!(hold_workers_for(12, Some(31)), 12);
-        assert_eq!(hold_workers_for(12, Some(15)), 4);
-        assert_eq!(hold_workers_for(12, Some(23)), 6);
-        assert_eq!(hold_workers_for(16, Some(31)), 12);
-        assert_eq!(hold_workers_for(32, Some(63)), 16);
-        assert_eq!(hold_workers_for(64, Some(255)), 24);
-        assert_eq!(hold_workers_for(1, None), 2);
-        for (logical, ram) in [(1, None), (4, Some(7)), (12, Some(31)), (32, Some(127)), (128, Some(15))] {
-            assert!(hold_workers_for(logical, ram) >= default_workers_for(logical, ram), "{logical} {ram:?}");
+        assert_eq!(hold_workers_for(12, Some(31), false), 12);
+        assert_eq!(hold_workers_for(12, Some(15), false), 4);
+        assert_eq!(hold_workers_for(12, Some(23), false), 6);
+        assert_eq!(hold_workers_for(16, Some(31), false), 12);
+        assert_eq!(hold_workers_for(32, Some(63), false), 16);
+        assert_eq!(hold_workers_for(64, Some(255), false), 24);
+        assert_eq!(hold_workers_for(1, None, false), 2);
+        assert_eq!(hold_workers_for(12, Some(15), true), 3);
+        assert_eq!(hold_workers_for(16, Some(31), true), 12);
+        for low_spec in [false, true] {
+            for (logical, ram) in [(1, None), (4, Some(7)), (12, Some(31)), (32, Some(127)), (128, Some(15))] {
+                assert!(
+                    hold_workers_for(logical, ram, low_spec) >= default_workers_for(logical, ram, low_spec),
+                    "{logical} {ram:?} {low_spec}"
+                );
+            }
         }
         // Workers 0..9 stay; 9..12 leave once the hold is over, not before.
         assert!(!leaves(8, 9, false));

@@ -75,6 +75,9 @@ Since **v1.1.8 (#852)**, `larp.exe` automatically prefers high-performance hardw
 | **8–10 GB** (RTX 3070, 3070 Ti, 3080 10GB, 4060 Ti 8GB) | **`series-s.cmd`** | `stream_budget = 2500` | DLSS Quality or Balanced, Frame Gen 2x, Texture Detail Default/-1 |
 | **6 GB** (RTX 2060, 3060 Laptop, 4050 Laptop — *tight!*) | **`series-s.cmd`** | `stream_budget = 1500` | DLSS Performance, Texture Detail -2, close browsers/overlays |
 
+> [!TIP]
+> **Low-spec PCs are detected automatically.** With **16 GiB of RAM or less**, or a card of **6 GB or less**, larp starts in its low-spec profile: a stream budget of a quarter of the card (1,536 MB on a 6 GB card), texture detail two levels down unless you set it, six DirectStorage workers, and at most three pipeline-compilation workers. Leave `stream_budget = default` and `texture_detail = default` in `options.ini`/the settings file and the profile fills them in. `LARP_LOW_SPEC=1` forces it on, `LARP_LOW_SPEC=0` turns it off. See [low-spec.md](low-spec.md).
+
 > [!NOTE]
 > **Do I always launch via `series-s.cmd` or `series-x.cmd`?**
 > Yes! Do **not** double-click `larp.exe` directly — `series-s.cmd` and `series-x.cmd` set `LARP_CACHE_DIR`, `LARP_DATA_DIR`, `LARP_DLSS_PATH`, and `LARP_FSR_PATH`. You can right-click `series-s.cmd` or `series-x.cmd` and click **Send to > Desktop (create shortcut)** for one-click launching.

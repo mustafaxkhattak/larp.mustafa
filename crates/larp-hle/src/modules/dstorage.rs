@@ -446,7 +446,10 @@ fn scheduler() -> Option<&'static Scheduler> {
         })
         .as_ref()?;
     STARTED.call_once(|| {
-        let default_workers = std::thread::available_parallelism().map_or(4, |n| n.get());
+        // A low-spec PC has little memory to spare for threads that mostly
+        // wait; six are enough to keep an NVMe drive busy.
+        let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let default_workers = if larp_gpu::cardmem::low_spec() { logical.min(6) } else { logical };
         let workers = std::env::var("LARP_DSTORAGE_WORKERS")
             .or_else(|_| std::env::var("DARNER_DSTORAGE_WORKERS"))
             .ok()

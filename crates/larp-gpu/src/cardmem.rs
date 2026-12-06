@@ -204,6 +204,70 @@ pub fn ask_texture_drop(levels: u32) {
 /// coarsest stays.
 const MOST_TEXTURE_DROP: u32 = 2;
 
+/// Whether this PC is to run as a low-spec one: little memory for the layer
+/// to work in. Automatic when the PC has 16 GiB of RAM or less, or a card of
+/// 6 GB or less (the title's sizes are console constants, so the layer's own
+/// budgets are what is left over). `LARP_LOW_SPEC=0` or `1` says it for the
+/// run, whatever the hardware.
+pub fn low_spec() -> bool {
+    static LOW: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        let asked = std::env::var("LARP_LOW_SPEC").ok();
+        let asked = asked.as_deref().map(str::trim).map(str::to_ascii_lowercase);
+        let asked = match asked.as_deref() {
+            Some("1" | "on" | "true" | "yes") => Some(true),
+            Some("0" | "off" | "false" | "no") => Some(false),
+            _ => None,
+        };
+        let ram = crate::host::total_physical_ram();
+        let vram = crate::host::dedicated_video_memory();
+        let low = asked.unwrap_or_else(|| auto_low_spec(ram, vram));
+        tracing::info!(
+            low,
+            ram_gib = ?ram.map(|b| b >> 30),
+            vram_mb = ?vram.map(|b| b >> 20),
+            "card memory: low-spec profile"
+        );
+        low
+    });
+    *LOW
+}
+
+/// The automatic part of [`low_spec`]: 16 GiB of RAM or less, or 6 GB of
+/// video memory or less. A PC that reports neither is not low spec.
+fn auto_low_spec(total_ram: Option<u64>, video_memory: Option<u64>) -> bool {
+    const RAM_LEAST: u64 = 16 << 30;
+    const VIDEO_LEAST: u64 = 6400 << 20;
+    total_ram.is_some_and(|b| b <= RAM_LEAST) || video_memory.is_some_and(|b| b <= VIDEO_LEAST)
+}
+
+/// The stream budget the low-spec profile gives a title that names none, in
+/// MB: a quarter of the card's own memory, between 1,024 and 3,072 MB (1,536
+/// MB for a 6 GB card). A Series S title otherwise sizes its streamed
+/// textures for 7,776 MiB of title memory, which a 6 GB card cannot hold.
+pub fn low_spec_stream_budget_mb() -> u64 {
+    low_spec_stream_budget_for(crate::host::dedicated_video_memory().map(|b| b >> 20))
+}
+
+fn low_spec_stream_budget_for(video_mb: Option<u64>) -> u64 {
+    const LEAST: u64 = 1024;
+    const MOST: u64 = 3072;
+    // No figure: a 6 GB card's share.
+    (video_mb.unwrap_or(6144) / 4).clamp(LEAST, MOST)
+}
+
+/// The texture detail the low-spec profile asks for when the player leaves
+/// it at the title's own: two levels down. `LARP_LOW_SPEC_TEXTURE_DROP`
+/// (`0..2`) overrides it; elsewhere the title's own choice stays.
+pub fn default_texture_drop() -> u32 {
+    static DROP: std::sync::LazyLock<u32> = std::sync::LazyLock::new(|| {
+        let asked = std::env::var("LARP_LOW_SPEC_TEXTURE_DROP")
+            .ok()
+            .and_then(|s| s.trim().parse::<u32>().ok());
+        asked.unwrap_or(if low_spec() { 2 } else { 0 }).min(MOST_TEXTURE_DROP)
+    });
+    *DROP
+}
+
 /// The levels below the title's choice; read at every band the title
 /// chooses.
 pub fn texture_drop() -> u32 {
@@ -351,4 +415,31 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
         c[PLACED_SMALL],
         mb(c[PLACED_SMALL_SAVED]),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_pc_is_low_spec_by_its_ram_or_its_card() {
+        const GIB: u64 = 1 << 30;
+        const MB: u64 = 1 << 20;
+        assert!(auto_low_spec(Some(16 * GIB), Some(24 * 1024 * MB)), "16 GiB of RAM");
+        assert!(auto_low_spec(Some(64 * GIB), Some(6 * 1024 * MB)), "a 6 GB card");
+        assert!(!auto_low_spec(Some(32 * GIB), Some(8 * 1024 * MB)), "32 GiB and 8 GB");
+        assert!(!auto_low_spec(None, None), "no figures");
+        // One figure is enough.
+        assert!(auto_low_spec(None, Some(4 * 1024 * MB)));
+        assert!(auto_low_spec(Some(8 * GIB), None));
+    }
+
+    #[test]
+    fn the_low_spec_stream_budget_is_a_quarter_of_the_card_within_bounds() {
+        assert_eq!(low_spec_stream_budget_for(Some(6144)), 1536);
+        assert_eq!(low_spec_stream_budget_for(Some(4096)), 1024);
+        assert_eq!(low_spec_stream_budget_for(Some(24576)), 3072);
+        assert_eq!(low_spec_stream_budget_for(Some(1024)), 1024);
+        assert_eq!(low_spec_stream_budget_for(None), 1536);
+    }
 }

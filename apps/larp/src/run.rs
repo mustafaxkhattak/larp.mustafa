@@ -90,6 +90,23 @@ pub fn run(
     });
     println!("console        {}", larp_hle::console::current().name());
     larp_hle::cardmem::ask(card_budget.map(|mb| mb << 20));
+    // A title's budgets are console constants (7,776 MiB of title memory as
+    // a Series S); on a low-spec PC the layer gives a smaller stream budget
+    // unless the launch or `options.ini` named one.
+    let low_spec = larp_hle::cardmem::low_spec();
+    let stream_budget = match stream_budget {
+        Some(mb) => Some(mb),
+        None if low_spec => Some(larp_hle::cardmem::low_spec_stream_budget_mb()),
+        None => None,
+    };
+    if low_spec {
+        println!(
+            "low-spec       on: stream budget {} MB, texture detail {} levels down by default \
+             (LARP_LOW_SPEC=0 turns it off)",
+            stream_budget.unwrap_or(0),
+            larp_hle::cardmem::default_texture_drop()
+        );
+    }
     let dlls = larp_loader::load_title_dlls(image.info(), title_dir, &images, &wanted)?;
     for (name, dll) in &dlls {
         println!("title dll      {name} at {:#x}", dll.base());
