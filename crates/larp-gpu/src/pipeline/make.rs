@@ -1453,6 +1453,7 @@ fn workers() -> bool {
             }
             let spawned = builder.spawn(move || {
                     let mut raised: Option<bool> = None;
+                    let keep_raised = pipeline_priority();
                     loop {
                         if leaves(i, steady, holding_input()) {
                             WORKERS.fetch_sub(1, Ordering::Relaxed);
@@ -1462,8 +1463,9 @@ fn workers() -> bool {
                         let p = next();
                         // Below the title's own threads (loading, recording),
                         // but not while it is held at its menu, where it has
-                        // little to do ([`raise_in_hold`]).
-                        let raise = raised_now(holding_input(), raise_in_hold());
+                        // little to do ([`raise_in_hold`]), and not at all
+                        // with `LARP_PIPELINE_PRIORITY=normal`.
+                        let raise = raised_now(holding_input(), raise_in_hold(), keep_raised);
                         if raised != Some(raise) {
                             raised = Some(raise);
                             // SAFETY: a plain call on our own thread.
@@ -1515,9 +1517,31 @@ fn parse_raise_in_hold(value: Option<&str>) -> Option<bool> {
     }
 }
 
+/// Whether the workers stay at normal priority after the menu hold too, to
+/// warm the cached pipelines faster at some cost to frame pacing.
+/// `LARP_PIPELINE_PRIORITY=normal|below`; unset, below normal.
+fn pipeline_priority() -> bool {
+    static KEEP: OnceLock<bool> = OnceLock::new();
+    *KEEP.get_or_init(|| {
+        let keep = matches!(
+            std::env::var("LARP_PIPELINE_PRIORITY")
+                .ok()
+                .map(|v| v.trim().to_ascii_lowercase())
+                .as_deref(),
+            Some("normal" | "1")
+        );
+        if keep {
+            tracing::info!(
+                "pipelines: workers stay at normal priority after the hold (LARP_PIPELINE_PRIORITY=normal)"
+            );
+        }
+        keep
+    })
+}
+
 /// Whether a worker runs at normal priority for the pipeline it makes next.
-fn raised_now(holding: bool, raise_in_hold: bool) -> bool {
-    holding && raise_in_hold
+fn raised_now(holding: bool, raise_in_hold: bool, keep_raised: bool) -> bool {
+    keep_raised || (holding && raise_in_hold)
 }
 
 /// The workers' time since the start, in ns: waiting for a pipeline to
@@ -1766,9 +1790,11 @@ mod tests {
 
     #[test]
     fn workers_are_raised_only_while_the_title_is_held_and_only_if_asked() {
-        assert!(raised_now(true, true));
-        assert!(!raised_now(false, true));
-        assert!(!raised_now(true, false));
-        assert!(!raised_now(false, false));
+        assert!(raised_now(true, true, false));
+        assert!(!raised_now(false, true, false));
+        assert!(!raised_now(true, false, false));
+        assert!(!raised_now(false, false, false));
+        assert!(raised_now(false, false, true));
+        assert!(raised_now(true, false, true));
     }
 }

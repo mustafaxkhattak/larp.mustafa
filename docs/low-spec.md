@@ -88,6 +88,8 @@ of the set is made in the background while you play, with the pipeline a draw
 asks for jumping the queue. Workers run at normal priority during the hold on
 low-spec, then drop below normal. Set `LARP_PIPELINE_HOLD_MAX_S=0` to wait for
 the whole set (the old behaviour), or a larger value for a longer head start.
-Later runs load the cache. A bigger stream budget is not
+Set `LARP_PIPELINE_PRIORITY=normal` to keep the workers at normal priority
+after the hold too, so the cache finishes warming during a session; it costs
+some frame pacing. Later runs load the cache. A bigger stream budget is not
 better on a small card: it only moves the same textures from the heaps to
 system memory and the PCIe bus.
