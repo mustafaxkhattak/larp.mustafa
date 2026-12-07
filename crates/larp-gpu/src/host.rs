@@ -654,34 +654,6 @@ pub(crate) fn long_ago(moment: u64, ms: u64, frames: u64) -> bool {
     (now >> 32).saturating_sub(moment >> 32) >= frames && tenths * 100 >= ms
 }
 
-/// Installed physical RAM on the host in bytes, from `GlobalMemoryStatusEx`.
-pub(crate) fn total_physical_ram() -> Option<u64> {
-    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
-    // SAFETY: plain data the call fills in.
-    let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
-    m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
-    // SAFETY: a sized structure.
-    let ok = unsafe { GlobalMemoryStatusEx(&mut m) } != 0;
-    (ok && m.ullTotalPhys > 0).then_some(m.ullTotalPhys)
-}
-
-/// The own memory of the card the system names for this process, in bytes:
-/// the high-performance adapter's on a laptop with two, else the first.
-/// `None` if DXGI names none.
-pub(crate) fn dedicated_video_memory() -> Option<u64> {
-    // SAFETY: a plain factory and adapter enumeration; every result is
-    // checked before use.
-    unsafe {
-        let factory = CreateDXGIFactory2::<IDXGIFactory6>(DXGI_CREATE_FACTORY_FLAGS(0)).ok()?;
-        let adapter = factory
-            .EnumAdapterByGpuPreference::<IDXGIAdapter1>(0, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE)
-            .or_else(|_| factory.EnumAdapters1(0))
-            .ok()?;
-        let desc = adapter.GetDesc1().ok()?;
-        (desc.DedicatedVideoMemory > 0).then_some(desc.DedicatedVideoMemory as u64)
-    }
-}
-
 /// Available physical RAM on the host in bytes, from `GlobalMemoryStatusEx`.
 pub(crate) fn available_physical_ram() -> Option<u64> {
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};

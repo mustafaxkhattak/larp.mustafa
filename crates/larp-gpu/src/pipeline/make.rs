@@ -876,7 +876,6 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
 /// with fading draws but never use the mask. A first request for a new
 /// variant is handled by [`ready`], including its usual cache lookup.
 fn listed() {
-    HOLD_BEGAN.get_or_init(Instant::now);
     HOLD.store(true, Ordering::Relaxed);
     let spawned = std::thread::Builder::new().name("larp-pipelines-listed".into()).spawn(|| {
         let began = Instant::now();
@@ -926,9 +925,6 @@ static LISTED_QUEUED: AtomicBool = AtomicBool::new(false);
 /// Whether the title is kept at its menu ([`holding_input`]).
 static HOLD: AtomicBool = AtomicBool::new(false);
 
-/// When the title was first kept at its menu ([`HOLD`]), for [`hold_max`].
-static HOLD_BEGAN: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
-
 /// Whether the title gets no input yet: from its first creation of a
 /// pipeline until the workers' queue has been empty for [`HOLD_EMPTY`]
 /// with the listed pipelines queued. The title's menu shows and its world
@@ -939,48 +935,10 @@ static HOLD_BEGAN: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
 /// later (the second batch of a first run, with no list; tens in play)
 /// are made beside the title.
 pub fn holding_input() -> bool {
-    HOLD.load(Ordering::Relaxed) && !hold_over()
+    HOLD.load(Ordering::Relaxed)
 }
 
 const HOLD_EMPTY: Duration = Duration::from_secs(3);
-
-/// How long the title may be kept at its menu before it gets its input
-/// anyway and the rest of the queue is made beside it, from
-/// `LARP_PIPELINE_HOLD_MAX_S` (seconds; `0` keeps it until every queued
-/// pipeline is made). Unset, 60 s on a low-spec PC, where the whole set
-/// takes far longer than a player will wait, and no limit elsewhere, where
-/// it is made in a minute or so.
-fn hold_max() -> Option<Duration> {
-    static MAX: OnceLock<Option<Duration>> = OnceLock::new();
-    *MAX.get_or_init(|| {
-        let max = match parse_hold_max(std::env::var("LARP_PIPELINE_HOLD_MAX_S").ok().as_deref()) {
-            Some(explicit) => explicit,
-            None if crate::cardmem::low_spec() => Some(Duration::from_secs(60)),
-            None => None,
-        };
-        match max {
-            Some(d) => tracing::info!(
-                hold_max_s = d.as_secs(),
-                "pipelines: the title's menu hold is bounded (LARP_PIPELINE_HOLD_MAX_S)"
-            ),
-            None => tracing::info!("pipelines: the title is held until every queued pipeline is made"),
-        }
-        max
-    })
-}
-
-/// `None` if `LARP_PIPELINE_HOLD_MAX_S` is unset or unreadable (use the
-/// default), `Some(None)` for `0` (no limit), `Some(Some(d))` for `d`.
-fn parse_hold_max(raw: Option<&str>) -> Option<Option<Duration>> {
-    let secs = raw?.trim().parse::<u64>().ok()?;
-    Some((secs > 0).then(|| Duration::from_secs(secs)))
-}
-
-/// Whether the title has stood at its menu for [`hold_max`]: it gets its
-/// input then, and the rest of the queue is made beside it.
-fn hold_over() -> bool {
-    HOLD_BEGAN.get().is_some_and(|began| hold_max().is_some_and(|max| began.elapsed() >= max))
-}
 
 /// Whether the title stands in [`wait_until_all_made`] (its watchdog is
 /// fed meanwhile, [`feeder`]).
@@ -1003,21 +961,14 @@ pub fn wait_until_all_made() {
     let waiting = WAITING.load(Ordering::Relaxed);
     feeder();
     AT_PHASES.store(true, Ordering::Relaxed);
-    let deadline = hold_max().map(|max| began + max);
-    let mut left_over = 0;
     while WAITING.load(Ordering::Relaxed) > 0 {
-        if deadline.is_some_and(|d| Instant::now() >= d) {
-            left_over = WAITING.load(Ordering::Relaxed);
-            break;
-        }
         std::thread::sleep(Duration::from_millis(50));
     }
     AT_PHASES.store(false, Ordering::Relaxed);
     tracing::info!(
         queued_at_its_start = waiting,
-        left_over,
         ms = began.elapsed().as_millis() as u64,
-        "pipelines: the title's render phases are built, its wait for pipelines is over"
+        "pipelines: the title's render phases are built, it was held until every queued pipeline was made"
     );
 }
 
@@ -1047,26 +998,10 @@ fn progress() {
         let mut batch_loaded_from = super::blobs::LOADED.load(Ordering::Relaxed);
         let mut empty_since: Option<Instant> = None;
         let mut shown: Option<(u64, u64, bool)> = None;
-        // Set when the menu hold ended with pipelines still queued: their bar
-        // stays off the picture during play, until the queue has drained once.
-        let mut suppress = false;
         loop {
             std::thread::sleep(Duration::from_millis(250));
             let waiting = WAITING.load(Ordering::Relaxed);
             let made = FINISHED.load(Ordering::Relaxed).saturating_sub(batch_from);
-            if HOLD.load(Ordering::Relaxed) && hold_over() {
-                HOLD.store(false, Ordering::Relaxed);
-                suppress = waiting > 0;
-                if suppress && shown.take().is_some() {
-                    crate::overlay::hide_top();
-                }
-                tracing::info!(
-                    made,
-                    waiting,
-                    hold_max_s = hold_max().map_or(0, |d| d.as_secs()),
-                    "pipelines: the menu hold is over, the title gets its input; the rest are made beside it"
-                );
-            }
             let of = made + waiting;
             let compiled = super::blobs::MADE.load(Ordering::Relaxed).saturating_sub(batch_made_from);
             let loaded = super::blobs::LOADED.load(Ordering::Relaxed).saturating_sub(batch_loaded_from);
@@ -1088,7 +1023,6 @@ fn progress() {
                     }
                 }
                 if !HOLD.load(Ordering::Relaxed) {
-                    suppress = false;
                     batch_from = FINISHED.load(Ordering::Relaxed);
                     batch_made_from = super::blobs::MADE.load(Ordering::Relaxed);
                     batch_loaded_from = super::blobs::LOADED.load(Ordering::Relaxed);
@@ -1100,7 +1034,7 @@ fn progress() {
             } else {
                 empty_since = None;
             }
-            if (hold || (!suppress && of >= SHOWN_FROM)) && shown != Some((made, of, loading_cache)) {
+            if (hold || of >= SHOWN_FROM) && shown != Some((made, of, loading_cache)) {
                 shown = Some((made, of, loading_cache));
                 crate::overlay::show_at_top(progress_panel(made, of, loading_cache));
             }
@@ -1329,8 +1263,7 @@ fn next() -> Arc<Pending> {
 fn worker_count() -> (usize, usize) {
     let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
     let ram_gib = total_ram_gib();
-    let low_spec = crate::cardmem::low_spec();
-    let default = default_workers_for(logical, ram_gib, low_spec);
+    let default = default_workers_for(logical, ram_gib);
     let env_val = std::env::var("LARP_PRELOAD_THREADS")
         .or_else(|_| std::env::var("LARP_PRELOAD_CPU"))
         .ok();
@@ -1344,16 +1277,9 @@ fn worker_count() -> (usize, usize) {
     };
     let (workers, while_held) = match asked {
         Some(n) => (n, n),
-        None => (default, hold_workers_for(logical, ram_gib, low_spec)),
+        None => (default, hold_workers_for(logical, ram_gib)),
     };
-    tracing::info!(
-        workers,
-        while_held,
-        logical,
-        ram_gib = ?ram_gib,
-        low_spec,
-        "host pipeline workers: started"
-    );
+    tracing::info!(workers, while_held, logical, ram_gib = ?ram_gib, "host pipeline workers: started");
     (workers, while_held)
 }
 
@@ -1380,24 +1306,16 @@ fn total_ram_gib() -> Option<u64> {
 /// pipelines, the driver's own cache empty): 8 workers 2,104 s and 9.9 GB
 /// private at most, 9 workers 1,854 s and 9.5 GB, 12 workers 1,723 s and
 /// 11.5 GB with 13 GB of the PC's memory still free.
-fn default_workers_for(logical: usize, ram_gib: Option<u64>, low_spec: bool) -> usize {
+fn default_workers_for(logical: usize, ram_gib: Option<u64>) -> usize {
     let cpu_target = (logical * 3 / 4).clamp(2, 24);
-    cpu_target.min(memory_cap(ram_gib, low_spec)).max(2)
+    cpu_target.min(memory_cap(ram_gib)).max(2)
 }
 
-/// The most workers a PC's memory lets compile at once: one less up to 16 GiB
-/// on the low-spec profile, where the RAM is also the title's and the card's
-/// streaming.
-fn memory_cap(ram_gib: Option<u64>, low_spec: bool) -> usize {
+/// The most workers a PC's memory lets compile at once.
+fn memory_cap(ram_gib: Option<u64>) -> usize {
     // (A PC sold with n GiB reports a little under it: 31 for 32.)
     match ram_gib {
-        Some(gb) if gb <= 16 => {
-            if low_spec {
-                3
-            } else {
-                4
-            }
-        }
+        Some(gb) if gb <= 16 => 4,
         Some(gb) if gb <= 24 => 6,
         Some(gb) if gb <= 32 => 12,
         Some(gb) if gb <= 64 => 16,
@@ -1410,11 +1328,8 @@ fn memory_cap(ram_gib: Option<u64>, low_spec: bool) -> usize {
 /// ([`holding_input`]): one for each logical processor, up to 24 and to what
 /// the memory lets ([`memory_cap`]). The title draws its menu and nothing
 /// else then, and the workers stay below its threads' priority.
-fn hold_workers_for(logical: usize, ram_gib: Option<u64>, low_spec: bool) -> usize {
-    logical
-        .clamp(2, 24)
-        .min(memory_cap(ram_gib, low_spec))
-        .max(default_workers_for(logical, ram_gib, low_spec))
+fn hold_workers_for(logical: usize, ram_gib: Option<u64>) -> usize {
+    logical.clamp(2, 24).min(memory_cap(ram_gib)).max(default_workers_for(logical, ram_gib))
 }
 
 /// Whether worker `index` leaves: one of those only the hold has
@@ -1453,7 +1368,6 @@ fn workers() -> bool {
             }
             let spawned = builder.spawn(move || {
                     let mut raised: Option<bool> = None;
-                    let keep_raised = pipeline_priority();
                     loop {
                         if leaves(i, steady, holding_input()) {
                             WORKERS.fetch_sub(1, Ordering::Relaxed);
@@ -1463,9 +1377,8 @@ fn workers() -> bool {
                         let p = next();
                         // Below the title's own threads (loading, recording),
                         // but not while it is held at its menu, where it has
-                        // little to do ([`raise_in_hold`]), and not at all
-                        // with `LARP_PIPELINE_PRIORITY=normal`.
-                        let raise = raised_now(holding_input(), raise_in_hold(), keep_raised);
+                        // little to do ([`raise_in_hold`]).
+                        let raise = raised_now(holding_input(), raise_in_hold());
                         if raised != Some(raise) {
                             raised = Some(raise);
                             // SAFETY: a plain call on our own thread.
@@ -1499,49 +1412,25 @@ fn workers() -> bool {
 
 /// Whether the workers run at normal priority while the title is held at
 /// its menu ([`holding_input`]), and below normal only from then on.
-/// `LARP_PIPELINE_HOLD_PRIORITY=normal|below`; unset, normal on a low-spec
-/// PC, where the title's threads otherwise starve the workers.
+/// `LARP_PIPELINE_HOLD_PRIORITY=normal|below`.
 fn raise_in_hold() -> bool {
     static RAISE: OnceLock<bool> = OnceLock::new();
-    *RAISE.get_or_init(|| {
-        parse_raise_in_hold(std::env::var("LARP_PIPELINE_HOLD_PRIORITY").ok().as_deref())
-            .unwrap_or_else(crate::cardmem::low_spec)
-    })
+    *RAISE.get_or_init(|| parse_raise_in_hold(std::env::var("LARP_PIPELINE_HOLD_PRIORITY").ok().as_deref()))
 }
 
-fn parse_raise_in_hold(value: Option<&str>) -> Option<bool> {
+fn parse_raise_in_hold(value: Option<&str>) -> bool {
     match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
-        Some("normal" | "1") => Some(true),
-        Some("below" | "below_normal" | "0") => Some(false),
-        _ => None,
+        Some("normal" | "1") => true,
+        Some("below" | "below_normal" | "0") => false,
+        _ => RAISE_IN_HOLD_DEFAULT,
     }
 }
 
-/// Whether the workers stay at normal priority after the menu hold too, to
-/// warm the cached pipelines faster at some cost to frame pacing.
-/// `LARP_PIPELINE_PRIORITY=normal|below`; unset, below normal.
-fn pipeline_priority() -> bool {
-    static KEEP: OnceLock<bool> = OnceLock::new();
-    *KEEP.get_or_init(|| {
-        let keep = matches!(
-            std::env::var("LARP_PIPELINE_PRIORITY")
-                .ok()
-                .map(|v| v.trim().to_ascii_lowercase())
-                .as_deref(),
-            Some("normal" | "1")
-        );
-        if keep {
-            tracing::info!(
-                "pipelines: workers stay at normal priority after the hold (LARP_PIPELINE_PRIORITY=normal)"
-            );
-        }
-        keep
-    })
-}
+const RAISE_IN_HOLD_DEFAULT: bool = false;
 
 /// Whether a worker runs at normal priority for the pipeline it makes next.
-fn raised_now(holding: bool, raise_in_hold: bool, keep_raised: bool) -> bool {
-    keep_raised || (holding && raise_in_hold)
+fn raised_now(holding: bool, raise_in_hold: bool) -> bool {
+    holding && raise_in_hold
 }
 
 /// The workers' time since the start, in ns: waiting for a pipeline to
@@ -1670,26 +1559,20 @@ mod tests {
     #[test]
     fn default_workers_are_capped_by_memory_and_never_exceed_the_processors_share() {
         // 12 threads: 9 by the processors, 8 with 32 GiB (reported as 31).
-        assert_eq!(default_workers_for(12, Some(31), false), 9);
-        assert_eq!(default_workers_for(12, Some(32), false), 9);
-        assert_eq!(default_workers_for(24, Some(31), false), 12);
-        assert_eq!(default_workers_for(12, Some(15), false), 4);
-        assert_eq!(default_workers_for(12, Some(23), false), 6);
-        assert_eq!(default_workers_for(12, Some(63), false), 9);
-        assert_eq!(default_workers_for(12, None, false), 8);
+        assert_eq!(default_workers_for(12, Some(31)), 9);
+        assert_eq!(default_workers_for(12, Some(32)), 9);
+        assert_eq!(default_workers_for(24, Some(31)), 12);
+        assert_eq!(default_workers_for(12, Some(15)), 4);
+        assert_eq!(default_workers_for(12, Some(23)), 6);
+        assert_eq!(default_workers_for(12, Some(63)), 9);
+        assert_eq!(default_workers_for(12, None), 8);
         // A large PC keeps what it had without the cap.
-        assert_eq!(default_workers_for(32, Some(63), false), 16);
-        assert_eq!(default_workers_for(32, Some(127), false), 24);
-        assert_eq!(default_workers_for(64, Some(255), false), 24);
+        assert_eq!(default_workers_for(32, Some(63)), 16);
+        assert_eq!(default_workers_for(32, Some(127)), 24);
+        assert_eq!(default_workers_for(64, Some(255)), 24);
         // Never fewer than 2, and memory never raises the count.
-        assert_eq!(default_workers_for(1, Some(7), false), 2);
-        assert_eq!(default_workers_for(4, Some(127), false), 3);
-        // The low-spec profile leaves one more worker's half gigabyte to a
-        // PC of 16 GiB or less.
-        assert_eq!(default_workers_for(12, Some(15), true), 3);
-        assert_eq!(default_workers_for(12, Some(16), true), 3);
-        assert_eq!(default_workers_for(12, Some(23), true), 6);
-        assert_eq!(default_workers_for(24, Some(15), true), 3);
+        assert_eq!(default_workers_for(1, Some(7)), 2);
+        assert_eq!(default_workers_for(4, Some(127)), 3);
     }
 
     fn pending(stage: &'static str, name: &str) -> Arc<Pending> {
@@ -1734,40 +1617,24 @@ mod tests {
 
     #[test]
     fn hold_priority_switch_parses() {
-        assert_eq!(parse_raise_in_hold(Some("normal")), Some(true));
-        assert_eq!(parse_raise_in_hold(Some(" 1 ")), Some(true));
-        assert_eq!(parse_raise_in_hold(Some("other")), None);
-        assert_eq!(parse_raise_in_hold(Some("Below")), Some(false));
-        assert_eq!(parse_raise_in_hold(None), None);
-    }
-
-    #[test]
-    fn menu_hold_limit_parses() {
-        assert_eq!(parse_hold_max(Some("90")), Some(Some(Duration::from_secs(90))));
-        assert_eq!(parse_hold_max(Some("30")), Some(Some(Duration::from_secs(30))));
-        assert_eq!(parse_hold_max(Some("0")), Some(None));
-        assert_eq!(parse_hold_max(Some("nonsense")), None);
-        assert_eq!(parse_hold_max(None), None);
+        assert!(parse_raise_in_hold(Some("normal")));
+        assert!(parse_raise_in_hold(Some(" 1 ")));
+        assert_eq!(parse_raise_in_hold(Some("other")), RAISE_IN_HOLD_DEFAULT);
+        assert!(!parse_raise_in_hold(Some("Below")));
+        assert_eq!(parse_raise_in_hold(None), RAISE_IN_HOLD_DEFAULT);
     }
 
     #[test]
     fn the_hold_has_a_worker_for_each_processor_within_the_memory_and_the_extra_leave_after() {
-        assert_eq!(hold_workers_for(12, Some(31), false), 12);
-        assert_eq!(hold_workers_for(12, Some(15), false), 4);
-        assert_eq!(hold_workers_for(12, Some(23), false), 6);
-        assert_eq!(hold_workers_for(16, Some(31), false), 12);
-        assert_eq!(hold_workers_for(32, Some(63), false), 16);
-        assert_eq!(hold_workers_for(64, Some(255), false), 24);
-        assert_eq!(hold_workers_for(1, None, false), 2);
-        assert_eq!(hold_workers_for(12, Some(15), true), 3);
-        assert_eq!(hold_workers_for(16, Some(31), true), 12);
-        for low_spec in [false, true] {
-            for (logical, ram) in [(1, None), (4, Some(7)), (12, Some(31)), (32, Some(127)), (128, Some(15))] {
-                assert!(
-                    hold_workers_for(logical, ram, low_spec) >= default_workers_for(logical, ram, low_spec),
-                    "{logical} {ram:?} {low_spec}"
-                );
-            }
+        assert_eq!(hold_workers_for(12, Some(31)), 12);
+        assert_eq!(hold_workers_for(12, Some(15)), 4);
+        assert_eq!(hold_workers_for(12, Some(23)), 6);
+        assert_eq!(hold_workers_for(16, Some(31)), 12);
+        assert_eq!(hold_workers_for(32, Some(63)), 16);
+        assert_eq!(hold_workers_for(64, Some(255)), 24);
+        assert_eq!(hold_workers_for(1, None), 2);
+        for (logical, ram) in [(1, None), (4, Some(7)), (12, Some(31)), (32, Some(127)), (128, Some(15))] {
+            assert!(hold_workers_for(logical, ram) >= default_workers_for(logical, ram), "{logical} {ram:?}");
         }
         // Workers 0..9 stay; 9..12 leave once the hold is over, not before.
         assert!(!leaves(8, 9, false));
@@ -1790,11 +1657,9 @@ mod tests {
 
     #[test]
     fn workers_are_raised_only_while_the_title_is_held_and_only_if_asked() {
-        assert!(raised_now(true, true, false));
-        assert!(!raised_now(false, true, false));
-        assert!(!raised_now(true, false, false));
-        assert!(!raised_now(false, false, false));
-        assert!(raised_now(false, false, true));
-        assert!(raised_now(true, false, true));
+        assert!(raised_now(true, true));
+        assert!(!raised_now(false, true));
+        assert!(!raised_now(true, false));
+        assert!(!raised_now(false, false));
     }
 }
